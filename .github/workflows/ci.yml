@@ -1,0 +1,16 @@
+# dausos-server: lint, test and build on Linux x64 and arm64.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: surfshark/dausos-ci/.github/workflows/go-server.yml@v1

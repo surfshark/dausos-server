@@ -1,0 +1,14 @@
+# dausos-server: on a version tag, build Linux x64 and arm64 and publish them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    uses: surfshark/dausos-ci/.github/workflows/go-server-release.yml@v1
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
