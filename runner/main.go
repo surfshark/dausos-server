@@ -105,6 +105,8 @@ type fileOptions struct {
 	HandshakesPerMinute int `json:"handshakes_per_minute"`
 	HandshakeBurst      int `json:"handshake_burst"`
 
+	ALPN []string `json:"alpn"`
+
 	Listen   string `json:"listen"`
 	PortFrom int    `json:"port_from"`
 	PortTo   int    `json:"port_to"`
@@ -157,6 +159,7 @@ func loadOptions(cfg *fileOptions) (*server.Options, error) {
 		RequestBurst:                   cfg.RequestBurst,
 		HandshakesPerMinute:            cfg.HandshakesPerMinute,
 		HandshakeBurst:                 cfg.HandshakeBurst,
+		ALPN:                           cfg.ALPN,
 	}
 
 	var err error

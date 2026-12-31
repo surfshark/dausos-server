@@ -61,6 +61,7 @@ The runner wires up `Options`, a `PortManager`, an `AddressManager`, `auth.FileA
 | `request_burst` | Requests to `/connect`, `/rekey`, `/disconnect` one source may make back to back before `requests_per_minute` applies. Must be at least 1. |
 | `handshakes_per_minute` | TLS handshakes one source may make per minute, sustained. Must be at least 1. See [Request limits](#request-limits). |
 | `handshake_burst` | TLS handshakes one source may make back to back before `handshakes_per_minute` applies. Must be at least 1. |
+| `alpn` | Optional. ALPN protocols offered after `http/1.1`, which is always offered. A client that selects one of them gets the same HTTP/1.1 API. Each must be 1 to 255 bytes, listed once, and not `http/1.1`, `h2` or `h2c`. |
 
 All three `*_file` paths are required. To make the key and the chain with OpenSSL, see [ML-DSA-87 certificates with OpenSSL](docs/certificates.md). The runner reads them at startup and passes the contents to the library. Startup fails if a file is missing, the private key is not ML-DSA-87, or the leaf or the intermediate does not hold an ML-DSA-87 key signed with ML-DSA-87. A key that does not match the leaf is not detected at startup; clients then fail the TLS handshake. Each file holds one PEM block; of a bundle only the first block is read.
 
@@ -84,7 +85,7 @@ The file is read once at startup. A connect or rekey is accepted only when the u
 
 ### Transport
 
-One HTTPS listener on `listen`, TLS 1.3 only, with `SecP384r1MLKEM1024` as the only key-exchange group; a client without it cannot connect. HTTP/1.1 only, one request per connection: connections are not kept alive, so every request is its own handshake. There is no plaintext fallback.
+One HTTPS listener on `listen`, TLS 1.3 only, with `SecP384r1MLKEM1024` as the only key-exchange group; a client without it cannot connect. HTTP/1.1 only, one request per connection: connections are not kept alive, so every request is its own handshake. There is no plaintext fallback. ALPN is optional: a client that offers none is served, and so is one that selects `http/1.1` or a protocol in `alpn`; a client that offers only other protocols is refused with the TLS alert `no_application_protocol`.
 
 ### Request limits
 
