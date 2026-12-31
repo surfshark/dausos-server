@@ -8,16 +8,24 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/surfshark/dausos-core/models"
 )
@@ -573,5 +581,144 @@ func TestHandlerRequestLimitOnOneConnection(t *testing.T) {
 
 	if len(control.calls) != 3 {
 		t.Fatalf("control called %d times, want 3", len(control.calls))
+	}
+}
+
+func TestOptionsALPN(t *testing.T) {
+	t.Parallel()
+
+	for name, alpn := range map[string][]string{
+		"empty":     {""},
+		"too long":  {strings.Repeat("x", 256)},
+		"http/1.1":  {"http/1.1"},
+		"h2":        {"h2"},
+		"h2c":       {"custom", "h2c"},
+		"duplicate": {"custom", "custom"},
+	} {
+		opts := testOptions()
+		opts.ALPN = alpn
+
+		if err := opts.Valid(); err == nil {
+			t.Errorf("%s: options accepted, want an error", name)
+		}
+	}
+
+	opts := testOptions()
+	opts.ALPN = []string{"custom", "http/1.0"}
+
+	if err := opts.Valid(); err != nil {
+		t.Fatalf("extra protocols rejected: %v", err)
+	}
+}
+
+// selfSignedTLS returns a TLS 1.3 config with a throwaway ECDSA certificate.
+// The ML-DSA-87 chain that NewTLSConfig builds changes nothing about ALPN.
+func selfSignedTLS(t *testing.T) *tls.Config {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+}
+
+// The listener always serves clients that offer no ALPN or "http/1.1", and
+// also those that select one of the configured extra protocols. The API is
+// the same HTTP/1.1 API on every one of them.
+func TestHTTPServerALPN(t *testing.T) {
+	t.Parallel()
+
+	opts := testOptions()
+	opts.ALPN = []string{"custom"}
+	control := &fakeControl{err: ErrUnauthorized}
+
+	h, err := NewHandler(opts, control)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	server := newHTTPServer(opts, ln.Addr().String(), selfSignedTLS(t), h)
+	server.ErrorLog = stdlog.New(io.Discard, "", 0)
+
+	go server.ServeTLS(ln, "", "")       //nolint:errcheck
+	t.Cleanup(func() { server.Close() }) //nolint:errcheck
+
+	for _, tc := range []struct {
+		name     string
+		offer    []string
+		selected string // "" with ok means no protocol was selected
+		ok       bool
+	}{
+		{"no ALPN", nil, "", true},
+		{"http/1.1", []string{"http/1.1"}, "http/1.1", true},
+		{"extra protocol", []string{"custom"}, "custom", true},
+		{"http/1.1 is preferred", []string{"custom", "http/1.1"}, "http/1.1", true},
+		{"browser-like", []string{"h2", "http/1.1"}, "http/1.1", true},
+		{"unknown protocol", []string{"other"}, "", false},
+		{"h2 only", []string{"h2"}, "", false},
+	} {
+		client := &http.Client{Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: tc.offer}, //nolint:gosec
+		}}
+
+		resp, err := client.Post("https://"+ln.Addr().String()+"/connect", "application/json", strings.NewReader("{}"))
+		client.CloseIdleConnections()
+
+		if !tc.ok {
+			if err == nil {
+				resp.Body.Close() //nolint:errcheck
+				t.Errorf("%s: request succeeded, want the handshake refused", tc.name)
+			}
+
+			continue
+		}
+
+		if err != nil {
+			t.Errorf("%s: request: %v", tc.name, err)
+
+			continue
+		}
+
+		resp.Body.Close() //nolint:errcheck
+
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want %d from the handler", tc.name, resp.StatusCode, http.StatusUnauthorized)
+		}
+
+		if resp.TLS.NegotiatedProtocol != tc.selected {
+			t.Errorf("%s: selected %q, want %q", tc.name, resp.TLS.NegotiatedProtocol, tc.selected)
+		}
+
+		if resp.Close != true {
+			t.Errorf("%s: connection kept alive", tc.name)
+		}
+
+		if control.clientIP != "127.0.0.1" {
+			t.Errorf("%s: client IP %q, want 127.0.0.1", tc.name, control.clientIP)
+		}
+
+		control.clientIP = ""
 	}
 }

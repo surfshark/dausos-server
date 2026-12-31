@@ -50,6 +50,12 @@ type Options struct {
 	HandshakesPerMinute int
 	HandshakeBurst      int
 
+	// ALPN lists protocols the HTTPS listener offers after "http/1.1",
+	// which net/http always offers. A client that selects one of them is
+	// served the same HTTP/1.1 API. A client that offers no ALPN is always
+	// accepted.
+	ALPN []string
+
 	MinProtocolVersion int
 }
 
@@ -130,11 +136,39 @@ func (o *Options) Valid() error {
 		return errors.New("handshakes per minute and handshake burst must be at least 1")
 	}
 
+	if err := validALPN(o.ALPN); err != nil {
+		return err
+	}
+
 	if o.MinProtocolVersion < ProtocolVersion0 || o.MinProtocolVersion > ProtocolVersionLatest {
 		return fmt.Errorf(
 			"min protocol version must be between %d and %d",
 			ProtocolVersion0, ProtocolVersionLatest,
 		)
+	}
+
+	return nil
+}
+
+// validALPN checks the extra ALPN protocols. "http/1.1" is always offered, so
+// it is not listed. HTTP/2 is refused: the server speaks HTTP/1.1 only, and a
+// client that selected "h2" would expect HTTP/2.
+func validALPN(protos []string) error {
+	seen := make(map[string]bool, len(protos))
+
+	for _, proto := range protos {
+		switch {
+		case len(proto) == 0 || len(proto) > 255:
+			return fmt.Errorf("ALPN protocol %q must be 1 to 255 bytes long", proto)
+		case proto == "http/1.1":
+			return errors.New(`ALPN protocol "http/1.1" is always offered; list only extra protocols`)
+		case proto == "h2" || proto == "h2c":
+			return fmt.Errorf("ALPN protocol %q is HTTP/2; the server speaks HTTP/1.1 only", proto)
+		case seen[proto]:
+			return fmt.Errorf("ALPN protocol %q is listed twice", proto)
+		}
+
+		seen[proto] = true
 	}
 
 	return nil

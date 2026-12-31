@@ -137,22 +137,7 @@ func (t *HTTPSTransport) Serve(control Control) error {
 		return err
 	}
 
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-
-	server := &http.Server{
-		Addr:              t.addr,
-		Handler:           h,
-		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: time.Duration(t.opts.ReadHeaderTimeout) * time.Second,
-		ReadTimeout:       time.Duration(t.opts.ReadTimeout) * time.Second,
-		WriteTimeout:      time.Duration(t.opts.WriteTimeout) * time.Second,
-		MaxHeaderBytes:    maxRequestBodyBytes,
-		Protocols:         protocols,
-		ErrorLog:          stdlog.New(hookWriter{}, "", 0),
-	}
-
-	server.SetKeepAlivesEnabled(false)
+	server := newHTTPServer(t.opts, t.addr, tlsConfig, h)
 
 	ln, err := net.Listen("tcp", t.addr)
 	if err != nil {
@@ -162,6 +147,99 @@ func (t *HTTPSTransport) Serve(control Control) error {
 
 	return server.ServeTLS(ln, "", "")
 }
+
+// newHTTPServer builds the HTTP/1.1-only server for the listener. net/http
+// always offers "http/1.1" (ServeTLS adds it if it is missing); it comes first
+// here, and opts.ALPN follows it.
+func newHTTPServer(opts *Options, addr string, tlsConfig *tls.Config, h http.Handler) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+
+	tlsConfig.NextProtos = append([]string{"http/1.1"}, opts.ALPN...)
+
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: time.Duration(opts.ReadHeaderTimeout) * time.Second,
+		ReadTimeout:       time.Duration(opts.ReadTimeout) * time.Second,
+		WriteTimeout:      time.Duration(opts.WriteTimeout) * time.Second,
+		MaxHeaderBytes:    maxRequestBodyBytes,
+		Protocols:         protocols,
+		ErrorLog:          stdlog.New(hookWriter{}, "", 0),
+	}
+
+	// net/http serves HTTP/1.1 only on connections that selected
+	// "http/1.1" or no protocol. It closes a connection that selected
+	// another one unless TLSNextProto has a handler for it, so each extra
+	// protocol gets one that serves the same API.
+	if len(opts.ALPN) > 0 {
+		server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler), len(opts.ALPN))
+		for _, proto := range opts.ALPN {
+			server.TLSNextProto[proto] = serveHTTP1
+		}
+	}
+
+	server.SetKeepAlivesEnabled(false)
+
+	return server
+}
+
+// serveHTTP1 serves HTTP/1.1 on conn, which selected one of the extra ALPN
+// protocols, with the same limits as s. It returns when conn is closed.
+func serveHTTP1(s *http.Server, conn *tls.Conn, h http.Handler) {
+	closed := make(chan struct{})
+
+	one := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: s.ReadHeaderTimeout,
+		ReadTimeout:       s.ReadTimeout,
+		WriteTimeout:      s.WriteTimeout,
+		MaxHeaderBytes:    s.MaxHeaderBytes,
+		ErrorLog:          s.ErrorLog,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				close(closed)
+			}
+		},
+	}
+
+	one.SetKeepAlivesEnabled(false)
+
+	_ = one.Serve(&oneConnListener{conn: tlsStateConn{conn}, addr: conn.LocalAddr(), closed: closed})
+}
+
+// tlsStateConn hides the *tls.Conn type from net/http, which would otherwise
+// look up the selected ALPN protocol again and close the connection. The
+// handler net/http passes to TLSNextProto still sets Request.TLS and
+// Request.RemoteAddr from the TLS connection.
+type tlsStateConn struct {
+	*tls.Conn
+}
+
+// oneConnListener accepts conn once, then blocks until it is closed, so that
+// Serve does not return while the connection is being served.
+type oneConnListener struct {
+	conn   net.Conn
+	addr   net.Addr
+	closed chan struct{}
+}
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	if conn := l.conn; conn != nil {
+		l.conn = nil
+
+		return conn, nil
+	}
+
+	<-l.closed
+
+	return nil, net.ErrClosed
+}
+
+func (l *oneConnListener) Close() error { return nil }
+
+func (l *oneConnListener) Addr() net.Addr { return l.addr }
 
 // ServeHTTP caps the request body and runs the mux.
 func (h *handler) ServeHTTP(wr http.ResponseWriter, r *http.Request) {

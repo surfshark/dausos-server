@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `alpn` option (`Options.ALPN`): extra ALPN protocols the listener offers
+  after `http/1.1`. A client that selects one of them is served the same
+  HTTP/1.1 API; before, net/http closed such a connection.
+
 ## [1.1.0] - 2026-12-16
 
 ### Versioning

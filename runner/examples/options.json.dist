@@ -24,6 +24,7 @@
   "request_burst": 60,
   "handshakes_per_minute": 120,
   "handshake_burst": 60,
+  "alpn": [],
   "listen": ":10000",
   "port_from": 10001,
   "port_to": 10010
